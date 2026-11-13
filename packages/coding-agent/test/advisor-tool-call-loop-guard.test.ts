@@ -201,7 +201,8 @@ describe("advisor tool-call loop guard", () => {
 		const advise = advisor.state.tools.find(tool => tool.name === "advise")!;
 		live().agent.state.isStreaming = true;
 		try {
-			await advise.execute(note, { note, severity: "concern" });
+			// Only a blocker interrupts a running turn (#13775); a concern waits for the next step.
+			await advise.execute(note, { note, severity: "blocker" });
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(live().agent.peekSteeringQueue()).toHaveLength(1);
 			live().agent.clearSteeringQueue();
@@ -593,7 +594,7 @@ describe("advisor tool-call loop guard", () => {
 				.find(tool => tool.name === "advise")!
 				.execute("next-note", {
 					note: "The next operation overwrites the destination file.",
-					severity: "concern",
+					severity: "blocker",
 				});
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(live().agent.peekSteeringQueue()).toHaveLength(1);

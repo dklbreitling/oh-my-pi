@@ -1116,8 +1116,9 @@ describe("AgentSession advisor toggle", () => {
 			// The model-visible prompt carries the same resolved budget.
 			expect(advisorPrompt()).toContain(`max ${budget} non-blockers/update (\`blocker\` exempt)`);
 			tool.beginUpdate(true);
+			// Only nits wait for the end of an in-progress turn; concerns route at once (#13775).
 			for (let i = 1; i <= budget + 1; i++) {
-				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "concern" });
+				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "nit" });
 				expect(JSON.stringify(result.content)).toContain(
 					i > budget ? "budget is spent" : "Queued for the end of the turn",
 				);

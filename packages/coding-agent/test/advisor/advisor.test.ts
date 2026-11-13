@@ -523,121 +523,319 @@ describe("advisor", () => {
 	});
 
 	describe("AdviseTool", () => {
-		it("dedupes delivered notes until reset, forwarding only strict escalations", async () => {
-			const { tool, delivered, say } = adviseHarness();
+		it("suppresses duplicate advice notes from the same advisor session", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			const note = "I'll pause here and wait for the YAML revision.";
+
+			await tool.execute("tc-1", { note, severity: "nit" });
+			await tool.execute("tc-2", { note, severity: "nit" });
+
+			expect(onAdvice).toHaveBeenCalledTimes(1);
+			expect(onAdvice).toHaveBeenCalledWith(note, "nit", undefined);
+		});
+
+		it("allows the same advice after delivered-note memory resets", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			const note = "Acknowledged.";
+
+			await tool.execute("tc-1", { note, severity: "nit" });
+			tool.resetDeliveredNotes();
+			await tool.execute("tc-2", { note, severity: "nit" });
+
+			expect(onAdvice).toHaveBeenCalledTimes(2);
+			expect(onAdvice).toHaveBeenNthCalledWith(1, note, "nit", undefined);
+			expect(onAdvice).toHaveBeenNthCalledWith(2, note, "nit", undefined);
+		});
+
+		it("forwards escalations of an already-delivered note and suppresses downgrades", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			const note = "Rename collides with the existing helper.";
+
+			await tool.execute("tc-1", { note, severity: "nit" });
+			await tool.execute("tc-2", { note, severity: "concern" });
+			await tool.execute("tc-3", { note, severity: "blocker" });
+			// De-escalation back to nit or concern is treated as a duplicate.
+			await tool.execute("tc-4", { note, severity: "concern" });
+			await tool.execute("tc-5", { note, severity: "nit" });
+
+			expect(onAdvice).toHaveBeenCalledTimes(3);
+			expect(onAdvice).toHaveBeenNthCalledWith(1, note, "nit", undefined);
+			expect(onAdvice).toHaveBeenNthCalledWith(2, note, "concern", undefined);
+			expect(onAdvice).toHaveBeenNthCalledWith(3, note, "blocker", undefined);
+		});
+
+		it("routes a normalized blocker escalation of an already-delivered note with the production guard", async () => {
+			// Regression: dedupe used to reject a delivered nit re-raised as a
+			// blocker. Normalization must retain rank-aware escalation.
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard(),
+			);
 			const note = "The migration drops the users table without a backup.";
-			const shouted = "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!";
-			await say(note, "nit");
-			await say(note, "nit");
-			await say(note, "concern");
-			expect(await say(shouted, "blocker")).toContain("Delivered.");
-			expect(await say(note, "concern")).toContain("Dropped: already raised");
-			expect(await say(note, "nit")).toContain("Dropped: already raised");
+			const escalatedNote = "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!";
+
+			await tool.execute("e-0", { note, severity: "nit" });
+			await tool.execute("e-1", { note: escalatedNote, severity: "blocker" });
+			await tool.execute("e-2", { note, severity: "concern" });
+			await tool.execute("e-3", { note, severity: "nit" });
 			expect(delivered).toEqual([
 				{ note, severity: "nit" },
-				{ note, severity: "concern" },
-				{ note: shouted, severity: "blocker" },
+				{ note: escalatedNote, severity: "blocker" },
 			]);
-
-			tool.resetDeliveredNotes();
-			await say(note, "nit");
-			expect(delivered).toHaveLength(4);
 		});
 
-		it("defers non-blockers per update and flushes the backlog on the next completed update", async () => {
-			const { tool, delivered, say } = adviseHarness();
+		it("defers only nits per update; concerns and blockers route immediately", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
 			const note = "The result still needs a focused regression test.";
-			tool.beginUpdate(true);
-			expect(await say(note)).toContain("Queued for the end of the turn");
-			await say(note);
-			await say("A destructive command is running.", "blocker");
-			expect(delivered).toEqual([{ note: "A destructive command is running.", severity: "blocker" }]);
 
 			tool.beginUpdate(true);
-			await say("Minor naming cleanup.", "nit");
-			await say("Minor   naming cleanup.", "concern");
+			await tool.execute("tc-1", { note, severity: "concern" });
+			await tool.execute("tc-2", { note: "A destructive command is running.", severity: "blocker" });
+
+			expect(onAdvice).toHaveBeenCalledTimes(2);
+			expect(onAdvice).toHaveBeenNthCalledWith(1, note, "concern", undefined);
+			expect(onAdvice).toHaveBeenNthCalledWith(2, "A destructive command is running.", "blocker", undefined);
+
+			tool.beginUpdate(true);
+			await tool.execute("tc-3", { note: "Minor naming cleanup.", severity: "nit" });
+			expect(onAdvice).toHaveBeenCalledTimes(2);
+
+			// Completing the turn deterministically flushes the withheld nit — no
+			// reliance on the advisor model re-raising it.
 			tool.beginUpdate(false);
-			expect(delivered.slice(1)).toEqual([
+			expect(onAdvice).toHaveBeenCalledTimes(3);
+			expect(onAdvice).toHaveBeenNthCalledWith(3, "Minor naming cleanup.", "nit", undefined);
+
+			// A later explicit re-raise of the delivered concern is deduped.
+			await tool.execute("tc-4", { note, severity: "concern" });
+			expect(onAdvice).toHaveBeenCalledTimes(3);
+		});
+
+		it("does not pile up duplicate deferred notes during a long mid-turn", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			const note = "Same point raised repeatedly.";
+
+			tool.beginUpdate(true);
+			await tool.execute("tc-1", { note, severity: "nit" });
+			await tool.execute("tc-2", { note, severity: "nit" });
+			await tool.execute("tc-3", { note, severity: "nit" });
+
+			tool.beginUpdate(false);
+			// Identical nit queued once, flushed once.
+			expect(onAdvice).toHaveBeenCalledTimes(1);
+			expect(onAdvice).toHaveBeenCalledWith(note, "nit", undefined);
+		});
+
+		it("routes a concern escalation of a queued nit immediately without freeing its budget slot", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+
+			tool.beginUpdate(true);
+			await tool.execute("tc-1", { note: "Same point raised repeatedly." });
+			expect(delivered).toEqual([]);
+			await tool.execute("tc-2", { note: "Same   point raised repeatedly.", severity: "concern" });
+			expect(delivered).toEqual([{ note: "Same   point raised repeatedly.", severity: "concern" }]);
+
+			await tool.execute("tc-3", { note: "Same point raised repeatedly.", severity: "nit" });
+			await tool.execute("tc-4", { note: "Same point raised repeatedly.", severity: "concern" });
+			await tool.execute("tc-5", { note: "Another live concern.", severity: "concern" });
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([{ note: "Same   point raised repeatedly.", severity: "concern" }]);
+		});
+
+		it("does not refund a routed concern's slot when its pending nit escalates again to blocker", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+			const note = "The write path drops buffered data.";
+
+			tool.beginUpdate(true);
+			await tool.execute("r-0", { note, severity: "nit" });
+			await tool.execute("r-1", { note, severity: "concern" });
+			await tool.execute("r-2", { note, severity: "blocker" });
+			await tool.execute("r-3", { note: "Another distinct concern.", severity: "concern" });
+			await tool.execute("r-4", { note: "Another distinct nit.", severity: "nit" });
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([
 				{ note, severity: "concern" },
-				{ note: "Minor naming cleanup.", severity: "concern" },
+				{ note, severity: "blocker" },
 			]);
-			await say(note);
-			expect(delivered).toHaveLength(3);
 		});
 
-		it("flushes every deferred concern past the per-update budget on a late catch-up (#10271)", async () => {
-			const { tool, notes, say } = adviseHarness();
-			const concerns = ["Scope navigation.", "BFS has no pill controls.", "Dispatched KeyboardEvent is untrusted."];
-			for (const note of concerns) {
+		it("preserves an older pending nit when its concern escalation exceeds the current update budget", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+			const note = "Check the lock lifetime.";
+
+			tool.beginUpdate(true);
+			await tool.execute("p-0", { note, severity: "nit" });
+			tool.beginUpdate(true);
+			await tool.execute("p-1", { note: "A separate live concern.", severity: "concern" });
+			await tool.execute("p-2", { note, severity: "concern" });
+			expect(delivered).toEqual([{ note: "A separate live concern.", severity: "concern" }]);
+
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([
+				{ note: "A separate live concern.", severity: "concern" },
+				{ note, severity: "nit" },
+			]);
+			tool.beginUpdate(false);
+			await tool.execute("p-3", { note, severity: "concern" });
+			expect(delivered).toEqual([
+				{ note: "A separate live concern.", severity: "concern" },
+				{ note, severity: "nit" },
+				{ note, severity: "concern" },
+			]);
+		});
+
+		it("flushes one deferred nit per update past the per-update emission budget on a late catch-up", async () => {
+			// Regression for #10271 ("The Advisor is Late"): in yolo mode the primary
+			// is continuously mid-turn, so the advisor runs many in-progress updates
+			// (one nit each) and the whole backlog is replayed in a single catch-up
+			// flush. Each note cleared the emission guard when it was emitted, so the
+			// flush must deliver the full backlog instead of collapsing it to one note.
+			const delivered: string[] = [];
+			// Admission runs at emission; the flush must not re-filter the backlog.
+			const tool = new AdviseTool(note => delivered.push(note), new AdvisorEmissionGuard({ budgetPerUpdate: 1 }));
+			const nits = [
+				"Bare `location` cannot work outside the page; inspect with `await page.url()`.",
+				"Scope navigation to the visualizer's own `.viz-container`.",
+				'BFS uses `progressType="bar"`, so it has no `.viz-pill` controls.',
+				"Tab switching delegates from a trusted click; a dispatched KeyboardEvent is untrusted.",
+			];
+			const concern = "The migration drops the users table without a backup.";
+
+			// Each nit arrives in its own in-progress advisor update.
+			for (const [i, note] of nits.entries()) {
 				tool.beginUpdate(true);
-				await say(note);
+				await tool.execute(`c-${i}`, { note, severity: "nit" });
 			}
-			expect(notes()).toEqual([]);
+			// All withheld mid-turn — nothing reaches the primary yet.
+			expect(delivered).toEqual([]);
+
+			// A later concern routes ahead of the withheld nit backlog.
+			tool.beginUpdate(true);
+			await tool.execute("c-4", { note: concern, severity: "concern" });
+			expect(delivered).toEqual([concern]);
+
 			tool.beginUpdate(false);
-			expect(notes()).toEqual(concerns);
+			expect(delivered).toEqual([concern, ...nits]);
 		});
 
-		it("drops in-progress notes past the budget without promising delivery (#3520)", async () => {
-			const { tool, notes, say } = adviseHarness(1);
+		it("caps an in-progress prompt spraying distinct nits before flushing", async () => {
+			// A single in-progress prompt must not build an unbounded backlog
+			// (#3520): the guard charges reservations at emission, not flush.
+			const delivered: string[] = [];
+			const tool = new AdviseTool(note => delivered.push(note), new AdvisorEmissionGuard({ budgetPerUpdate: 1 }));
+
 			tool.beginUpdate(true);
-			expect(await say("First mid-turn concern.")).toContain("Queued for the end of the turn");
-			for (const note of ["Second mid-turn concern.", "Third mid-turn concern."]) {
-				const text = await say(note);
-				expect(text).toContain("Dropped:");
-				expect(text).toContain("budget");
-				expect(text).not.toContain("delivered automatically");
-				expect(text).not.toContain("queued");
-			}
+			await tool.execute("x-0", { note: "First mid-turn nit.", severity: "nit" });
+			await tool.execute("x-1", { note: "Second mid-turn nit.", severity: "nit" });
+			await tool.execute("x-2", { note: "Third mid-turn nit.", severity: "nit" });
+			expect(delivered).toEqual([]);
 			tool.beginUpdate(false);
-			expect(notes()).toEqual(["First mid-turn concern."]);
+			expect(delivered).toEqual(["First mid-turn nit."]);
 		});
 
-		it("lets a concern displace a pending nit of the same update while blockers deliver live", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
+		it("routes a concern immediately and drops the same-update pending nit it displaces", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+
 			tool.beginUpdate(true);
-			await say("Nit: rename the helper.", "nit");
-			await say("Concern: the helper drops the lock early.");
-			await say("Blocker: the write path is broken.", "blocker");
-			expect(delivered).toEqual([{ note: "Blocker: the write path is broken.", severity: "blocker" }]);
+			await tool.execute("e-0", { note: "Nit: rename the helper.", severity: "nit" });
+			await tool.execute("e-1", { note: "Concern: the helper drops the lock early.", severity: "concern" });
+			expect(delivered).toEqual([{ note: "Concern: the helper drops the lock early.", severity: "concern" }]);
+			// A distinct blocker is budget-exempt without displacing any reservation.
+			await tool.execute("e-2", { note: "Blocker: the write path is broken.", severity: "blocker" });
 			tool.beginUpdate(false);
-			expect(delivered[1]).toEqual({ note: "Concern: the helper drops the lock early.", severity: "concern" });
-			expect(delivered).toHaveLength(2);
+			expect(delivered).toEqual([
+				{ note: "Concern: the helper drops the lock early.", severity: "concern" },
+				{ note: "Blocker: the write path is broken.", severity: "blocker" },
+			]);
 		});
 
 		it("keeps a prior update's pending reservation when the current update displaces its own", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
+			// Older reservations hold no current-update slot and cannot be displaced.
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+
 			tool.beginUpdate(true);
-			await say("Nit from the first review.", "nit");
+			await tool.execute("p-0", { note: "Nit from the first review.", severity: "nit" });
 			tool.beginUpdate(true);
-			await say("Nit from the second review.", "nit");
-			expect(await say("Concern from the second review.")).toContain("Queued for the end of the turn");
+			await tool.execute("p-1", { note: "Nit from the second review.", severity: "nit" });
+			await tool.execute("p-2", { note: "Concern from the second review.", severity: "concern" });
+			expect(delivered).toEqual([{ note: "Concern from the second review.", severity: "concern" }]);
+
 			tool.beginUpdate(false);
 			expect(delivered).toEqual([
-				{ note: "Nit from the first review.", severity: "nit" },
 				{ note: "Concern from the second review.", severity: "concern" },
+				{ note: "Nit from the first review.", severity: "nit" },
 			]);
 		});
 
-		it("evicts the lowest-rank pending note at capacity", async () => {
-			const { tool, notes, say } = adviseHarness(3);
+		it("admits multiple pending nits up to budget and displaces only pending notes at capacity", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 3 }),
+			);
+
 			tool.beginUpdate(true);
-			await say("Nit: naming.", "nit");
-			await say("Nit: formatting.", "nit");
-			await say("Concern: lock leak.");
-			await say("Concern: null deref.");
+			await tool.execute("b-0", { note: "Concern: lock leak.", severity: "concern" });
+			await tool.execute("b-1", { note: "Nit: naming.", severity: "nit" });
+			await tool.execute("b-2", { note: "Nit: formatting.", severity: "nit" });
+			expect(delivered).toEqual([{ note: "Concern: lock leak.", severity: "concern" }]);
+			await tool.execute("b-3", { note: "Concern: null deref.", severity: "concern" });
+			expect(delivered).toEqual([
+				{ note: "Concern: lock leak.", severity: "concern" },
+				{ note: "Concern: null deref.", severity: "concern" },
+			]);
+
 			tool.beginUpdate(false);
-			expect(notes()).toHaveLength(3);
-			expect(notes()).toEqual(expect.arrayContaining(["Concern: lock leak.", "Concern: null deref."]));
-			expect(notes().filter(n => n.startsWith("Nit:"))).toHaveLength(1);
+			expect(delivered).toEqual([
+				{ note: "Concern: lock leak.", severity: "concern" },
+				{ note: "Concern: null deref.", severity: "concern" },
+				{ note: "Nit: formatting.", severity: "nit" },
+			]);
 		});
 
-		it("rate-limits an equal-rank newcomer after a pending note escalates in place", async () => {
-			const { tool, delivered, say } = adviseHarness(2);
+		it("charges one slot for a pending nit escalated to concern and rate-limits after the remaining slot fills", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 2 }),
+			);
+
 			tool.beginUpdate(true);
-			await say("Issue A.", "nit");
-			await say("Issue A.");
-			await say("Issue B.");
-			expect(await say("Issue C.")).toContain("Dropped:");
+			await tool.execute("d-0", { note: "Issue A.", severity: "nit" });
+			await tool.execute("d-1", { note: "Issue A.", severity: "concern" });
+			await tool.execute("d-2", { note: "Issue B.", severity: "concern" });
+			await tool.execute("d-3", { note: "Issue C.", severity: "concern" });
+			expect(delivered).toEqual([
+				{ note: "Issue A.", severity: "concern" },
+				{ note: "Issue B.", severity: "concern" },
+			]);
+
 			tool.beginUpdate(false);
 			expect(delivered).toEqual([
 				{ note: "Issue A.", severity: "concern" },
@@ -645,78 +843,181 @@ describe("advisor", () => {
 			]);
 		});
 
-		it("does not let a suppressed phrase burn the deferred slot ahead of a real concern", async () => {
-			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			expect(await say("Stop.")).toContain("nothing actionable");
-			await say("The migration drops the users table without a backup.");
+		it.each(["nit", "concern"] as const)(
+			"does not let suppressed noise spend the budget ahead of a real %s",
+			async severity => {
+				const delivered: string[] = [];
+				const tool = new AdviseTool(note => delivered.push(note), new AdvisorEmissionGuard({ budgetPerUpdate: 1 }));
+				const note = "The migration drops the users table without a backup.";
+
+				tool.beginUpdate(true);
+				await tool.execute("n-0", { note: "Stop.", severity });
+				await tool.execute("n-1", { note, severity });
+				expect(delivered).toEqual(severity === "nit" ? [] : [note]);
+				tool.beginUpdate(false);
+				expect(delivered).toEqual([note]);
+			},
+		);
+
+		it("admits a rate-limited live concern on the next update without replaying delivered notes", async () => {
+			const delivered: string[] = [];
+			const tool = new AdviseTool(note => delivered.push(note), new AdvisorEmissionGuard({ budgetPerUpdate: 1 }));
+
 			tool.beginUpdate(false);
-			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
+			await tool.execute("s-0", { note: "First distinct live concern.", severity: "concern" });
+			await tool.execute("s-1", { note: "Second distinct live concern.", severity: "concern" });
+			await tool.execute("s-2", { note: "Third distinct live concern.", severity: "concern" });
+			expect(delivered).toEqual(["First distinct live concern."]);
+
+			tool.beginUpdate(false);
+			await tool.execute("s-3", { note: "First distinct live concern.", severity: "concern" });
+			await tool.execute("s-4", { note: "Second distinct live concern.", severity: "concern" });
+			await tool.execute("s-5", { note: "Third distinct live concern.", severity: "concern" });
+			expect(delivered).toEqual(["First distinct live concern.", "Second distinct live concern."]);
 		});
 
-		it("rate-limits live over-budget notes, including escalations past a delivered nit", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
+		it("cannot create an extra live slot by escalating past a delivered nit", async () => {
+			// A routed nit keeps its budget slot: delivery cannot be retracted.
+			const delivered: { note: string; severity?: string }[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+
 			tool.beginUpdate(false);
-			expect(await say("First live nit.", "nit")).toContain("Delivered.");
-			for (const note of ["Second distinct live concern.", "Third distinct live concern."]) {
-				const text = await say(note);
-				expect(text).toContain("Dropped:");
-				expect(text).toContain("budget");
-				expect(text).not.toContain("Duplicate");
-			}
-			expect(delivered).toEqual([{ note: "First live nit.", severity: "nit" }]);
+			await tool.execute("r-0", { note: "Nit: rename the helper.", severity: "nit" });
+			await tool.execute("r-1", {
+				note: "Concern: the helper drops the lock early.",
+				severity: "concern",
+			});
+			expect(delivered).toEqual([{ note: "Nit: rename the helper.", severity: "nit" }]);
 		});
 
-		it("delivers a blocker escalation of a reserved note live and does not re-flush the reservation", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
-			const escalated = { note: "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!", severity: "blocker" };
+		it("delivers a blocker escalation of a reserved note live instead of dropping it as already seen", async () => {
+			// A note reserved as a nit during an in-progress update, then
+			// escalated to blocker before the backlog flushes, even with
+			// casing/punctuation changed, must reuse its normalized reservation and
+			// interrupt at blocker severity now — not be rejected as already-seen
+			// and arrive late at the lower deferred severity.
+			const delivered: { note: string; severity?: string }[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+			const note = "The migration drops the users table without a backup.";
+			const escalatedNote = "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!";
+
 			tool.beginUpdate(true);
-			await say("The migration drops the users table without a backup.");
+			await tool.execute("e-0", { note, severity: "nit" });
+			// Reserved, not delivered.
 			expect(delivered).toEqual([]);
+
 			tool.beginUpdate(true);
-			await say(escalated.note, "blocker");
-			expect(delivered).toEqual([escalated]);
+			await tool.execute("e-1", { note: escalatedNote, severity: "blocker" });
+			// The blocker escalation is delivered live, at blocker severity.
+			expect(delivered).toEqual([{ note: escalatedNote, severity: "blocker" }]);
+
+			// The consumed reservation is not re-delivered as a stale nit at flush.
 			tool.beginUpdate(false);
-			expect(delivered).toEqual([escalated]);
+			expect(delivered).toEqual([{ note: escalatedNote, severity: "blocker" }]);
+		});
+
+		it("releases only a still-pending nit's budget slot when it escalates directly to blocker", async () => {
+			const delivered: AdvisorNote[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+			const note = "The migration has no rollback.";
+
+			tool.beginUpdate(true);
+			await tool.execute("b-0", { note, severity: "nit" });
+			await tool.execute("b-1", { note, severity: "blocker" });
+			await tool.execute("b-2", { note: "Check the rollback lock.", severity: "concern" });
+			expect(delivered).toEqual([
+				{ note, severity: "blocker" },
+				{ note: "Check the rollback lock.", severity: "concern" },
+			]);
+
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([
+				{ note, severity: "blocker" },
+				{ note: "Check the rollback lock.", severity: "concern" },
+			]);
 		});
 
 		it("flushDeferredNotes delivers the backlog without resetting the update budget", async () => {
-			const { tool, delivered, say } = adviseHarness(1);
+			// The terminal-boundary flush is not a new advisor update: reserved
+			// notes route immediately and stay charged to the current update as
+			// routed (non-displaceable), so a follow-up emission in the same
+			// update still faces the spent budget. The next beginUpdate resets it.
+			const delivered: { note: string; severity?: string }[] = [];
+			const tool = new AdviseTool(
+				(note, severity) => delivered.push({ note, severity }),
+				new AdvisorEmissionGuard({ budgetPerUpdate: 1 }),
+			);
+
 			tool.beginUpdate(true);
-			await say("Nit held behind the turn.", "nit");
+			await tool.execute("f-0", { note: "Nit held behind the turn.", severity: "nit" });
+			expect(delivered).toEqual([]);
+
 			tool.flushDeferredNotes();
 			expect(delivered).toEqual([{ note: "Nit held behind the turn.", severity: "nit" }]);
-			expect(await say("Concern after the flush.")).toContain("budget");
-			expect(delivered).toHaveLength(1);
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([{ note: "Nit held behind the turn.", severity: "nit" }]);
+
+			// Same update continues: the flushed nit's slot is charged and routed,
+			// so a distinct concern is rate-limited — no second delivery.
+			await tool.execute("f-1", { note: "Concern after the flush.", severity: "concern" });
+			expect(delivered).toEqual([{ note: "Nit held behind the turn.", severity: "nit" }]);
+
+			// The next advisor update starts with a fresh budget.
 			tool.beginUpdate(false);
-			await say("Concern after the flush.");
-			expect(delivered).toHaveLength(2);
+			await tool.execute("f-2", { note: "Concern after the flush.", severity: "concern" });
+			expect(delivered).toEqual([
+				{ note: "Nit held behind the turn.", severity: "nit" },
+				{ note: "Concern after the flush.", severity: "concern" },
+			]);
 		});
 
 		it("resetDeliveredNotes resets the guard and the pending backlog together", async () => {
-			const { tool, notes, say } = adviseHarness(1);
+			const delivered: string[] = [];
+			const tool = new AdviseTool(note => delivered.push(note), new AdvisorEmissionGuard({ budgetPerUpdate: 1 }));
+
 			tool.beginUpdate(true);
-			await say("Queued but never flushed.");
+			await tool.execute("q-0", { note: "Queued but never flushed.", severity: "nit" });
 			tool.resetDeliveredNotes();
+
+			// The pending reservation is gone: no flush replay after the reset.
 			tool.flushDeferredNotes();
-			expect(notes()).toEqual([]);
-			await say("Queued but never flushed.");
-			expect(notes()).toEqual(["Queued but never flushed."]);
+			expect(delivered).toEqual([]);
+
+			// The guard's dedupe memory is gone too: the same note admits again.
+			await tool.execute("q-1", { note: "Queued but never flushed.", severity: "nit" });
+			expect(delivered).toEqual(["Queued but never flushed."]);
 		});
 
-		it("emits and admits nothing from a cancelled review", async () => {
-			const { tool, notes, say } = adviseHarness();
+		it("emits nothing from a cancelled review", async () => {
+			const delivered: string[] = [];
+			const tool = new AdviseTool(note => delivered.push(note));
+			const cancelled = new AbortController();
+			cancelled.abort();
 			tool.beginUpdate(false);
-			await say("Stale finding.", "blocker", AbortSignal.abort());
-			expect(notes()).toEqual([]);
-			await say("Stale finding.", "blocker");
-			expect(notes()).toEqual(["Stale finding."]);
+			await tool.execute("x-0", { note: "Stale finding.", severity: "blocker" }, cancelled.signal);
+			expect(delivered).toEqual([]);
+			// Nothing was admitted either: a later review may raise it.
+			await tool.execute("x-1", { note: "Stale finding.", severity: "blocker" });
+			expect(delivered).toEqual(["Stale finding."]);
 		});
 
-		it("validates parameters", () => {
-			const tool = new AdviseTool(vi.fn());
-			expect(tool.parameters({ note: "x", severity: "concern" }) instanceof type.errors).toBe(false);
-			expect(tool.parameters({ note: 123, severity: "invalid" }) instanceof type.errors).toBe(true);
+		it("validates parameters using ArkType", () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			const valid = tool.parameters({ note: "x", severity: "concern" });
+			expect(valid instanceof type.errors).toBe(false);
+
+			const invalid = tool.parameters({ note: 123, severity: "invalid" });
+			expect(invalid instanceof type.errors).toBe(true);
 		});
 	});
 
@@ -3182,12 +3483,13 @@ describe("advisor", () => {
 			...([undefined, "nit", "concern", "blocker"] as const).map(
 				severity => [{ ...terminal, severity, continueSeverity: "nit", preserveOnly: true }, "preserve"] as const,
 			),
-			// Live headless advice keeps the normal channels until the primary finishes.
-			[{ ...base, severity: "nit", streaming: true, preserveOnly: true }, "aside"],
-			...interrupting.map(
-				severity => [{ ...base, severity, streaming: true, preserveOnly: true }, "steer"] as const,
+			// Live headless advice keeps the normal channels until the primary finishes: only a
+			// blocker interrupts a running turn, anything else waits for its next step (#13775).
+			...(["nit", "concern"] as const).map(
+				severity => [{ ...base, severity, streaming: true, preserveOnly: true }, "aside"] as const,
 			),
-			// A non-interrupting note goes to the aside queue unless idle on a terminal answer.
+			[{ ...base, severity: "blocker", streaming: true, preserveOnly: true }, "steer"],
+			// Nothing polls the aside queue of an idle or aborting loop: a note that cannot wake it stays visible.
 			[
 				{
 					...base,
@@ -3197,14 +3499,14 @@ describe("advisor", () => {
 					streaming: true,
 					aborting: true,
 				},
-				"aside",
+				"preserve",
 			],
-			[{ ...base, severity: undefined, continueSeverity: "nit" }, "aside"],
-			// Concern/blocker steer when no user interrupt is in effect.
-			...interrupting.flatMap(severity =>
-				[true, false].map(
-					streaming => [{ ...base, severity, continueSeverity: "blocker", streaming }, "steer"] as const,
-				),
+			[{ ...base, severity: undefined, continueSeverity: "nit" }, "preserve"],
+			// A live concern rides to the next step; a blocker steers live and wakes an idle loop.
+			[{ ...base, severity: "concern", continueSeverity: "blocker", streaming: true }, "aside"],
+			[{ ...base, severity: "concern", continueSeverity: "blocker" }, "steer"],
+			...([true, false] as const).map(
+				streaming => [{ ...base, severity: "blocker", continueSeverity: "blocker", streaming }, "steer"] as const,
 			),
 			// After a terminal answer the continue threshold decides; #5628: a blocker always continues.
 			[{ ...terminal, severity: undefined, continueSeverity: "nit" }, "steer"],
@@ -3224,9 +3526,8 @@ describe("advisor", () => {
 			// Suppressed: preserve while idle or aborting (no auto-resume), steer once streaming again.
 			...interrupting.map(severity => [{ ...base, severity, autoResumeSuppressed: true }, "preserve"] as const),
 			[{ ...base, severity: "blocker", autoResumeSuppressed: true, streaming: true, aborting: true }, "preserve"],
-			...interrupting.map(
-				severity => [{ ...base, severity, autoResumeSuppressed: true, streaming: true }, "steer"] as const,
-			),
+			[{ ...base, severity: "concern", autoResumeSuppressed: true, streaming: true }, "aside"],
+			[{ ...base, severity: "blocker", autoResumeSuppressed: true, streaming: true }, "steer"],
 		] as const)("%o → %s", (input, channel) => {
 			expect(resolveAdvisorDeliveryChannel(input)).toBe(channel);
 		});
