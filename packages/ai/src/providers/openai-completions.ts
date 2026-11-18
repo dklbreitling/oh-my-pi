@@ -164,6 +164,8 @@ import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishS
 export { applyOpenRouterRoutingVariant } from "./openai-shared";
 
 const OPENAI_TOOL_CALL_ID_MAX_LENGTH = 40;
+/** A router model id (`cloudflare/auto`, `cloudflare/auto-beta`, `openrouter/auto`): it serves another model. */
+const ROUTER_ALIAS = /(?:^|\/)auto(?:-[a-z]+)?$/;
 
 type OpenAICompletionsReasoningField = NonNullable<ResolvedOpenAICompat["reasoningContentField"]>;
 
@@ -1623,6 +1625,9 @@ const streamOpenAICompletionsOnce = (
 					return this;
 				},
 			};
+			// Model id the chunks report. A router (Cloudflare AI Gateway `cloudflare/auto`, …)
+			// reports the model it selected there, not the requested alias.
+			let reportedModel: string | undefined;
 			for await (const chunk of billingWaitAwareStream) {
 				if (!chunk || typeof chunk !== "object") continue;
 				// Rate-limit/overload bodies sent inside an HTTP 200 stream (Azure,
@@ -1661,6 +1666,9 @@ const streamOpenAICompletionsOnce = (
 					const upstreamProvider = (chunk as ProviderAttributedChatCompletionChunk).provider;
 					output.upstreamProvider =
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
+				}
+				if (!reportedModel && typeof chunk.model === "string" && chunk.model.length > 0) {
+					reportedModel = chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -2113,6 +2121,15 @@ const streamOpenAICompletionsOnce = (
 			} else {
 				finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
+			}
+
+			// A model named by a signed reasoning block is more exact, so it wins. Only a router
+			// alias (`cloudflare/auto`, `openrouter/auto`) picks another model: a plain provider's
+			// chunks name a dated snapshot of the requested id, which is the same model and must not
+			// read as another one (same-model reasoning carry compares served models).
+			// shortcut: router aliases are matched by their `auto` id; add a model flag if one is named otherwise.
+			if (!output.upstreamModel && reportedModel && reportedModel !== model.id && ROUTER_ALIAS.test(model.id)) {
+				output.upstreamModel = reportedModel;
 			}
 
 			// Some OpenAI-compatible hosts stream structured `tool_calls` but report
