@@ -3040,6 +3040,7 @@ export default function (pi) {
 					rerenderMessage: () => {},
 					refreshTranscript: () => {},
 					getLinkClicksAvailable: () => false,
+					getToolActivityHidden: () => false,
 					setStatus: () => {},
 					setWorkingMessage: () => {},
 					setWidget: () => {},
