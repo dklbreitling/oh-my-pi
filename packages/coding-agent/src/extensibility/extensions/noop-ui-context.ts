@@ -16,6 +16,7 @@ export function createNoOpUIContext(getLinkClicksAvailable: () => boolean): Exte
 		rerenderMessage: () => {},
 		refreshTranscript: () => {},
 		getLinkClicksAvailable,
+		getToolActivityHidden: () => false,
 		setStatus: () => {},
 		setWorkingMessage: () => {},
 		setWidget: () => {},
