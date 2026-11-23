@@ -2566,6 +2566,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						api: message.api,
 						provider: message.provider,
 						model: message.model,
+						...(message.upstreamModel ? { upstreamModel: message.upstreamModel } : {}),
 						usage: message.usage,
 						stopReason: message.stopReason,
 						errorMessage: message.errorMessage,
