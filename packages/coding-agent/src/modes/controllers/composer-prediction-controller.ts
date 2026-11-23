@@ -7,7 +7,7 @@ import { PLACEHOLDER_RE } from "../../secrets/placeholder";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
-import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
+import { COMPLETION_TEXT_MAX_CHARS, completionRecord, replyUsageFields } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
@@ -411,15 +411,7 @@ export class ComposerPredictionController {
 			source.session.sessionManager.appendModelUsage(
 				{
 					purpose: USAGE_PURPOSE,
-					api: message.api,
-					provider: message.provider,
-					model: message.model,
-					...(message.upstreamModel ? { upstreamModel: message.upstreamModel } : {}),
-					usage: message.usage,
-					stopReason: message.stopReason,
-					errorMessage: message.errorMessage,
-					duration: message.duration,
-					ttft: message.ttft,
+					...replyUsageFields(message),
 					completion,
 				},
 				{ sessionId: source.sessionId, parentId: source.leafId },
