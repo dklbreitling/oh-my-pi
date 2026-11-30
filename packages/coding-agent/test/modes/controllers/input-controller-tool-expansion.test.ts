@@ -20,7 +20,8 @@ describe("InputController tool output expansion", () => {
 		expect(showStatus).toHaveBeenCalledWith("Tool output expansion: enabled");
 	});
 
-	it("does not expand hidden tool activity and explains why", () => {
+	// Summaries and error details expand with the same flag, so hiding tool cards must not lock it.
+	it("expands with tool activity hidden and says the tool cards stay hidden", () => {
 		const showStatus = vi.fn();
 		const ctx = {
 			toolActivity: "hidden",
@@ -31,8 +32,9 @@ describe("InputController tool output expansion", () => {
 
 		new InputController(ctx).toggleToolOutputExpansion();
 
-		expect(ctx.toolOutputExpanded).toBe(false);
-		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
+		expect(ctx.toolOutputExpanded).toBe(true);
+		expect(ctx.toolActivity).toBe("hidden");
+		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("tool activity stays hidden"));
 	});
 });
 

@@ -3214,14 +3214,17 @@ export class InputController {
 	}
 
 	toggleToolOutputExpansion(): void {
-		if (this.ctx.toolActivity === "hidden") {
-			const visibilityKey = actionKey("app.tools.toggleVisibility", this.ctx.keybindings);
-			const visibilityHint = visibilityKey ? `${visibilityKey} or /settings` : "/settings";
-			this.ctx.showStatus(`Tool activity is hidden — show it with ${visibilityHint} before expanding`);
+		// Summaries and error details read the same flag, so it toggles while tool activity is
+		// hidden too; hidden tool cards stay hidden (they check `display.toolActivity` first).
+		this.setToolsExpanded(!this.ctx.toolOutputExpanded);
+		const state = this.ctx.toolOutputExpanded ? "enabled" : "disabled";
+		if (this.ctx.toolActivity !== "hidden") {
+			this.ctx.showStatus(`Tool output expansion: ${state}`);
 			return;
 		}
-		this.setToolsExpanded(!this.ctx.toolOutputExpanded);
-		this.ctx.showStatus(`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`);
+		const visibilityKey = actionKey("app.tools.toggleVisibility", this.ctx.keybindings);
+		const visibilityHint = visibilityKey ? `${visibilityKey} or /settings` : "/settings";
+		this.ctx.showStatus(`Expansion: ${state} · tool activity stays hidden (show it with ${visibilityHint})`);
 	}
 
 	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */
