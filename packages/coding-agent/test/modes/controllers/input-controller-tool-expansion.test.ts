@@ -8,7 +8,13 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 describe("InputController tool output expansion", () => {
 	it.each([
 		["flips the reactive expansion flag", "detailed", true, "Tool output expansion: enabled"],
-		["does not expand hidden tool activity and explains why", "hidden", false, expect.stringContaining("/settings")],
+		// Summaries and error details expand with the same flag, so hiding tool cards must not lock it.
+		[
+			"expands with tool activity hidden and says the tool cards stay hidden",
+			"hidden",
+			true,
+			expect.stringContaining("tool activity stays hidden"),
+		],
 	])("%s", (_name, toolActivity, expanded, status) => {
 		const showStatus = vi.fn();
 		const ctx = {
