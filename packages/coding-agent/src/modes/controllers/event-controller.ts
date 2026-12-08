@@ -213,13 +213,19 @@ function describeWaitedIds(ids: readonly string[], noun: string): string | undef
 /**
  * Working-row text while a paused run waits only on outside sources (background
  * jobs, child agents, queued results or peer messages); short enough for a
- * narrow terminal.
+ * narrow terminal. A lone job shows what it does (its intent, e.g. "Waiting for
+ * the review agent"): a bash job watching an outside agent is otherwise just an id.
  */
-function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
-	const parts = [
-		describeWaitedIds(sources?.jobs ?? [], "background job"),
-		describeWaitedIds(sources?.agents ?? [], "agent"),
-	].filter(part => part !== undefined);
+function formatAsyncWaitLabel(sources: WakeSources | undefined, jobIntent: (id: string) => unknown): string {
+	const jobs = sources?.jobs ?? [];
+	const agents = sources?.agents ?? [];
+	if (jobs.length === 1 && agents.length === 0) {
+		const intent = workingIntentLabel(jobIntent(jobs[0]!));
+		if (intent) return `${intent} (${jobs[0]})`;
+	}
+	const parts = [describeWaitedIds(jobs, "background job"), describeWaitedIds(agents, "agent")].filter(
+		part => part !== undefined,
+	);
 	if (parts.length > 0) return `Waiting for ${parts.join("; ")}`;
 	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
 }
@@ -2752,7 +2758,12 @@ export class EventController {
 		if (this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
 		this.#showingAsyncWait = true;
 		this.ctx.ensureWorkingRow();
-		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
+		this.ctx.setWorkingMessage(() =>
+			formatAsyncWaitLabel(
+				session.wakeSources,
+				id => session.getAsyncJobSnapshot()?.running.find(job => job.id === id)?.intent,
+			),
+		);
 	}
 
 	/**

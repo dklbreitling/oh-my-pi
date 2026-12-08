@@ -42,8 +42,8 @@ describe("InteractiveMode live working label", () => {
 			.filter(line => line.length > 0);
 
 	/** Run a prompt that starts a background job and finish its submission; the run then waits on the job. */
-	async function runOnJob(showPause: boolean): Promise<string> {
-		const jobId = jobs.register("bash", "sleep 150", async () => await jobGate.promise);
+	async function runOnJob(showPause: boolean, intent?: string): Promise<string> {
+		const jobId = jobs.register("bash", "sleep 150", async () => await jobGate.promise, intent ? { intent } : {});
 		const input = h.mode.startPendingSubmission({ text: "start the long job" });
 		await h.session.prompt(input.text);
 		await h.session.waitForIdle();
@@ -77,6 +77,12 @@ describe("InteractiveMode live working label", () => {
 		expect(statusRows()).toEqual([expect.stringContaining("Creating worktree on wt/test…")]);
 		h.mode.clearWorking("maintenance");
 		expect(statusRows()).toEqual(waiting);
+	});
+
+	// A bash job that watches a child agent says what it waits for; its id alone reads as a shell job.
+	it("names the wait by the lone job's intent", async () => {
+		const jobId = await runOnJob(true, "Waiting for fix-518 to finish");
+		expect(statusRows()).toEqual([expect.stringContaining(`Waiting for fix-518 to finish (${jobId})`)]);
 	});
 
 	it("names no wait when a row comes down in a gap the run did not yield in", async () => {
